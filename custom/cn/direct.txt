@@ -1,0 +1,1 @@
+# Extra direct domains, one per line. "full:" matches the exact name only.

@@ -1,0 +1,83 @@
+name: Weekly update
+
+on:
+  schedule:
+    - cron: "37 13 * * 1"
+  workflow_dispatch:
+    inputs:
+      allow_drop:
+        description: "Accept lists that became much shorter"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Test
+        run: python3 -B -m unittest discover -s tests
+
+      - name: Get the rule set compilers
+        run: |
+          mkdir "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          gh release download v1.14.7 -p 'sing-box-1.14.7-linux-amd64.tar.gz' --repo SagerNet/sing-box
+          gh release download v1.19.34 -p 'mihomo-linux-amd64-compatible-v1.19.34.gz' --repo MetaCubeX/mihomo
+          sha256sum --check <<'CHECKSUMS'
+          f75e976ec0159c7d4734708d66247303a3f5c923614aa37c5764bfd82e57b97a  sing-box-1.14.7-linux-amd64.tar.gz
+          2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06  mihomo-linux-amd64-compatible-v1.19.34.gz
+          CHECKSUMS
+          tar -xzf sing-box-*.tar.gz --strip-components=1
+          gzip -dc mihomo-*.gz > mihomo
+          chmod +x mihomo sing-box
+
+      - name: Build
+        env:
+          ALLOW_DROP: ${{ inputs.allow_drop && '--allow-drop' || '' }}
+        run: |
+          python3 -B scripts/build.py $ALLOW_DROP \
+            --sing-box "$RUNNER_TEMP/tools/sing-box" --mihomo "$RUNNER_TEMP/tools/mihomo" | tee "$RUNNER_TEMP/summary.md"
+          cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the compiled rule sets
+        run: |
+          match() { "$RUNNER_TEMP/tools/sing-box" rule-set match -f binary "dist/sing-box/$1.srs" "$2" 2>&1 | grep -q "match rules"; }
+          match geosite-ir digikala.com
+          match geosite-cn www.baidu.com
+          match geosite-ru gosuslugi.ru
+          match geosite-tr www.trendyol.com
+          match geoip-ir 185.143.233.1
+          ! match geosite-ir telegram.org
+          ! match geoip-ir 8.8.8.8
+          for file in dist/mihomo/*.txt; do test -s "${file%.txt}.mrs"; done
+
+      - name: Publish
+        run: |
+          tag=$(date -u +%Y%m%d%H%M)
+          bot() { git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' "$@"; }
+
+          git add data
+          bot commit -m "Update lists $tag"
+          git push origin HEAD:main
+
+          (cd dist && zip -qr "$RUNNER_TEMP/rules.zip" .)
+          gh release create "$tag" --title "$tag" --notes-file "$RUNNER_TEMP/summary.md" \
+            dist/*.dat dist/*.sha256sum dist/manifest.json "$RUNNER_TEMP/rules.zip"
+
+          # The release branch holds only the newest files, for direct links.
+          cd dist
+          git init -q -b release
+          git add .
+          bot commit -qm "$tag"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
+            push -f "https://github.com/$GITHUB_REPOSITORY" release
